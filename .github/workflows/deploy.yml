@@ -1,0 +1,222 @@
+name: Deploy — Cloudflare Pages (frontend) + Render (backend)
+
+on:
+  push:
+    branches: [main, dev, dev-integration, vcomm-1, vcomm-2, vcomm-3]
+  workflow_dispatch: {}
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+# ── Per-project config (the only lines that differ between repos) ──
+env:
+  PROJECT_NAME: vcomm
+  PUBLISH_DIR: frontend/build
+  BUILD_CMD: cd frontend && npm ci && CI=false npm run build
+
+jobs:
+  # ── Build filter + single "started" ping ─────────────────────────
+  # Detects which package changed; docs-only commits match neither
+  # filter, so nothing deploys and no Slack message is sent.
+  # shared/ + root lockfile count for both (each builds against shared).
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      frontend: ${{ steps.f.outputs.frontend }}
+      backend: ${{ steps.f.outputs.backend }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: f
+        with:
+          filters: |
+            frontend:
+              - 'frontend/**'
+              - 'package.json'
+              - 'package-lock.json'
+            backend:
+              - 'backend/**'
+              - 'package.json'
+              - 'package-lock.json'
+
+      # One "started" message for the whole run, only when something deploys.
+      - name: Notify started
+        if: steps.f.outputs.frontend == 'true' || steps.f.outputs.backend == 'true' || github.event_name == 'workflow_dispatch'
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          set +e
+          TITLE="🟡 $PROJECT_NAME · build started"
+          BODY=$(printf '*Started* · branch `%s`\n`%s` by %s' "$GITHUB_REF_NAME" "${GITHUB_SHA:0:7}" "$GITHUB_ACTOR")
+          curl -s -X POST "$SLACK_WEBHOOK_URL" -H 'Content-Type: application/json' \
+            --data "$(jq -n --arg t "$TITLE" --arg b "$BODY" '{blocks:[{type:"header",text:{type:"plain_text",text:$t,emoji:true}},{type:"section",text:{type:"mrkdwn",text:$b}}]}')"
+
+  deploy:
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Build
+        shell: bash
+        env:
+          # CRA inlines REACT_APP_* at build time, and the build runs here
+          # (not on Cloudflare), so the backend URL must be injected here.
+          REACT_APP_API_BASE_URL: ${{ github.ref_name == 'main' && secrets.REACT_APP_API_BASE_URL || secrets.REACT_APP_API_BASE_URL_DEV }}
+        run: |
+          set -eo pipefail
+          eval "$BUILD_CMD" 2>&1 | tee build.log
+
+      - name: Deploy to Cloudflare Pages
+        id: deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -eo pipefail
+          npx wrangler@3 pages project create "$PROJECT_NAME" --production-branch=main 2>/dev/null || true
+          npx wrangler@3 pages deploy "$PUBLISH_DIR" --project-name="$PROJECT_NAME" --branch="$GITHUB_REF_NAME" 2>&1 | tee deploy.log
+          SUB=$(curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PROJECT_NAME" | jq -r '.result.subdomain')
+          if [ "$GITHUB_REF_NAME" = "main" ]; then
+            URL="https://$SUB"
+          else
+            ALIAS=$(printf '%s' "$GITHUB_REF_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' | cut -c1-28)
+            URL="https://$ALIAS.$SUB"
+          fi
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+         
+
+  # ── Backend tests (dev branches only) ────────────────────────────
+  test-backend:
+    needs: changes
+    if: (github.event_name == 'workflow_dispatch' || needs.changes.outputs.backend == 'true')
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install dependencies
+        run: npm ci
+      
+      - name: Run tests
+        env:
+          JWT_SECRET: ${{secrets.JWT_SECRET}}
+          POSTGRES_DB: ${{ secrets.POSTGRES_DB }}
+          POSTGRES_USER: ${{ secrets.POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          POSTGRES_HOST: ${{ secrets.POSTGRES_HOST }}
+          POSTGRES_PORT: ${{ secrets.POSTGRES_PORT }}
+        run: npm test -- --ci --forceExit
+
+  # ── Backend → Render ───────────────────────────────────────────
+  deploy-backend:
+    needs: [changes, test-backend]
+    if: |
+      always() &&
+      (github.event_name == 'workflow_dispatch' || needs.changes.outputs.backend == 'true') &&
+      (needs.test-backend.result == 'success' || needs.test-backend.result == 'skipped')
+    runs-on: ubuntu-latest
+    outputs:
+      url: ${{ steps.render.outputs.url }}
+      deploy_id: ${{ steps.render.outputs.deploy_id }}
+    env:
+      RENDER_SERVICE_ID: ${{ github.ref_name == 'main' && secrets.RENDER_SERVICE_ID || secrets.RENDER_SERVICE_ID_DEV }}
+    steps:
+      - name: Trigger Render deploy and wait
+        id: render
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+        run: |
+          set -uo pipefail
+          API="https://api.render.com/v1/services/$RENDER_SERVICE_ID"
+          AUTH="Authorization: Bearer $RENDER_API_KEY"
+
+          # Kick off a fresh build + deploy of the current main commit.
+          DEPLOY_ID=$(curl -fsS -X POST "$API/deploys" -H "$AUTH" -H 'Content-Type: application/json' -d '{}' | jq -r '.id // empty')
+          if [ -z "$DEPLOY_ID" ]; then echo "::error::Failed to trigger Render deploy"; exit 1; fi
+          echo "deploy_id=$DEPLOY_ID" >> "$GITHUB_OUTPUT"
+          echo "Triggered Render deploy $DEPLOY_ID"
+
+          # Poll until the deploy reaches a terminal state (max ~20 min).
+          SUCCESS=0
+          for i in $(seq 1 120); do
+            RESP=$(curl -fsS "$API/deploys/$DEPLOY_ID" -H "$AUTH" || true)
+            STATUS=$(printf '%s' "$RESP" | jq -r '.status // "unknown"' 2>/dev/null || echo unknown)
+            echo "[$i] status=$STATUS"
+            case "$STATUS" in
+              live) echo "status=live" >> "$GITHUB_OUTPUT"; SUCCESS=1; break ;;
+              build_failed|update_failed|pre_deploy_failed|canceled|deactivated)
+                echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+                echo "::error::Render deploy ended with status $STATUS"; exit 1 ;;
+            esac
+            sleep 10
+          done
+          if [ "$SUCCESS" != "1" ]; then echo "::error::Timed out waiting for Render deploy"; exit 1; fi
+
+          # Public service URL for the success message.
+          URL=$(curl -fsS "$API" -H "$AUTH" | jq -r '.serviceDetails.url // empty')
+          [ -z "$URL" ] && URL="https://dashboard.render.com/web/$RENDER_SERVICE_ID"
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+  # ── Single combined result message ───────────────────────────────
+  # Runs after both deploys regardless of outcome, and posts ONE Slack
+  # message summarizing whatever ran (skipped sides are omitted).
+  notify:
+    needs: [changes, deploy, test-backend, deploy-backend]
+    if: always() && (needs.changes.outputs.frontend == 'true' || needs.changes.outputs.backend == 'true' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify result
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          FE_RESULT: ${{ needs.deploy.result }}
+          FE_URL: ${{ needs.deploy.outputs.url }}
+          BE_RESULT: ${{ needs.deploy-backend.result }}
+          BE_URL: ${{ needs.deploy-backend.outputs.url }}
+          BE_DEPLOY_ID: ${{ needs.deploy-backend.outputs.deploy_id }}
+          RENDER_SERVICE_ID: ${{ github.ref_name == 'main' && secrets.RENDER_SERVICE_ID || secrets.RENDER_SERVICE_ID_DEV }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set +e
+          lines=()
+          case "$FE_RESULT" in
+            success)   lines+=("Frontend: ✅ <$FE_URL>") ;;
+            failure)   lines+=("Frontend: ❌ <$RUN_URL|build failed — logs>") ;;
+            cancelled) lines+=("Frontend: ⚠️ cancelled") ;;
+          esac
+          case "$BE_RESULT" in
+            success)   lines+=("Backend: ✅ <${BE_URL}/api/health>") ;;
+            failure)
+              if [ -n "$BE_DEPLOY_ID" ]; then
+                BE_LINK="https://dashboard.render.com/web/$RENDER_SERVICE_ID/deploys/$BE_DEPLOY_ID"
+              else
+                BE_LINK="https://dashboard.render.com/web/$RENDER_SERVICE_ID/deploys"
+              fi
+              lines+=("Backend: ❌ <$BE_LINK|deploy failed — Render logs>") ;;
+            cancelled) lines+=("Backend: ⚠️ cancelled") ;;
+          esac
+
+          if [ "$FE_RESULT" = "failure" ] || [ "$BE_RESULT" = "failure" ]; then
+            TITLE="❌ $PROJECT_NAME · deploy failed"
+          else
+            TITLE="✅ $PROJECT_NAME · deployed"
+          fi
+
+          BODY=$(printf '*%s* · `%s` by %s' "$GITHUB_REF_NAME" "${GITHUB_SHA:0:7}" "$GITHUB_ACTOR")
+          for l in "${lines[@]}"; do BODY=$(printf '%s\n%s' "$BODY" "$l"); done
+
+          curl -s -X POST "$SLACK_WEBHOOK_URL" -H 'Content-Type: application/json' \
+            --data "$(jq -n --arg t "$TITLE" --arg b "$BODY" '{blocks:[{type:"header",text:{type:"plain_text",text:$t,emoji:true}},{type:"section",text:{type:"mrkdwn",text:$b}}]}')"
